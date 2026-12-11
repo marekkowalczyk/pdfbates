@@ -1,26 +1,179 @@
 #!/usr/bin/env bash
 
-# [[ -z "$@" ]] && echo "Usage: pdfbates filename.pdf starting-number (default 1) padding-zeros (default 0)" && exit 2
+VERSION="1.0.0"
+TOOL_NAME="pdfbates"
+# Resolve /usr/local/bin symlink so vendored lib/ is found in the tool repo.
+SCRIPT_DIR="$(cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=lib/pdftools-globs.sh
+source "$SCRIPT_DIR/lib/pdftools-globs.sh"
 
-# for file in $1; do
-# done
+usage() {
+  cat << EOF
+Usage: ${0##*/} [OPTIONS] [-- ] [FILE_OR_PATTERN... | . | --all]
+Add Bates page numbers to PDF files in-place.
 
-for file in "$@"; do
-    printf 'Stamping with page number %s\n' "$file"
-    tmp=$(mktemp "$(dirname "$file")/.pdfbates.XXXXXX")
-    if cpdf "$file" -add-text "%Bates" -bates "1" -bates-pad-to "0" -bottomright 16 -font "Helvetica" -color "black" -opacity 0.3 -o "$tmp"; then
-        mv "$tmp" "$file"
-    else
-        rm -f "$tmp"
-        echo "Error: pdfbates failed on '$file'" >&2
-    fi
-    # cpdf "$file" -add-text "%Bates" -bates "${2:-1}" -bates-pad-to "${3:-0}" -bottomright 16 -font "Helvetica" -color "black" -opacity 0.3 -o "$file"
+Options:
+  -s, --start N   Starting Bates number (default: 1)
+  -p, --pad N     Zero-pad Bates numbers to N digits (default: 0)
+  -a, --all       Process all *.pdf / *.PDF files in the current directory
+  -n, --dry-run   Show what would be done without modifying files
+  -v, --verbose   Report each file as it's numbered (default: silent on success)
+  -q, --quiet     Suppress all non-error output, overriding --verbose
+  -h, --help      Display this help and exit
+  -V, --version   Print version and exit
+  --              End of options; remaining args treated as filenames
+
+Passing . is equivalent to --all.
+EOF
+  exit 0
+}
+
+is_uint() {
+  case "$1" in
+    ''|*[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+# Defaults
+start=1
+pad=0
+dry_run=false
+verbose=false
+quiet=false
+exit_status=0
+files=()
+all=false
+
+# Argument parsing
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help)    usage ;;
+    -V|--version)
+      echo "pdfbates $VERSION"
+      if command -v cpdf >/dev/null 2>&1; then
+        cpdf -version 2>&1 | head -1
+      else
+        echo "cpdf: not found" >&2
+      fi
+      exit 0 ;;
+    -s|--start)
+      if [ $# -lt 2 ]; then
+        echo "pdfbates: $1 requires an argument" >&2; exit 1
+      fi
+      if ! is_uint "$2"; then
+        echo "pdfbates: invalid start number '$2' (expected non-negative integer)" >&2; exit 1
+      fi
+      start="$2"; shift 2 ;;
+    --start=*)
+      val="${1#--start=}"
+      if ! is_uint "$val"; then
+        echo "pdfbates: invalid start number '$val' (expected non-negative integer)" >&2; exit 1
+      fi
+      start="$val"; shift ;;
+    -p|--pad)
+      if [ $# -lt 2 ]; then
+        echo "pdfbates: $1 requires an argument" >&2; exit 1
+      fi
+      if ! is_uint "$2"; then
+        echo "pdfbates: invalid pad width '$2' (expected non-negative integer)" >&2; exit 1
+      fi
+      pad="$2"; shift 2 ;;
+    --pad=*)
+      val="${1#--pad=}"
+      if ! is_uint "$val"; then
+        echo "pdfbates: invalid pad width '$val' (expected non-negative integer)" >&2; exit 1
+      fi
+      pad="$val"; shift ;;
+    -n|--dry-run) dry_run=true; shift ;;
+    -v|--verbose) verbose=true; shift ;;
+    -q|--quiet)   quiet=true; shift ;;
+    -a|--all|.)   all=true; shift ;;
+    --)           shift; files+=("$@"); break ;;
+    -*)           echo "pdfbates: unknown option '$1'" >&2; exit 1 ;;
+    *)            files+=("$1"); shift ;;
+  esac
 done
 
+log() { [ "$quiet" = false ] && echo "$@"; }
+vlog() { [ "$verbose" = true ] && [ "$quiet" = false ] && echo "$@"; }
 
+if [ "$all" = true ] && [ "${#files[@]}" -gt 0 ]; then
+  echo "pdfbates: cannot combine --all with explicit filenames" >&2; exit 1
+fi
 
+if [ "$all" = true ]; then
+  shopt -s nullglob
+  files=(*.pdf *.PDF)
+  shopt -u nullglob
+  if [ "${#files[@]}" -eq 0 ]; then
+    echo "pdfbates: no PDF files found in current directory" >&2; exit 1
+  fi
+fi
 
+if [ "${#files[@]}" -eq 0 ]; then
+  echo "pdfbates: no files specified" >&2; exit 1
+fi
 
+pdftools_expand_args files || exit_status=1
+if [ "${#files[@]}" -eq 0 ]; then
+  echo "pdfbates: no PDF files to process" >&2; exit 1
+fi
 
+if [ "$dry_run" = false ] && ! command -v cpdf >/dev/null 2>&1; then
+  echo "pdfbates: cpdf: command not found" >&2; exit 1
+fi
 
+# Clean up temp file on exit/interrupt
+tmpfile=""
+# shellcheck disable=SC2317
+cleanup() { [ -n "$tmpfile" ] && rm -f "$tmpfile"; }
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
+# Process files
+for file in "${files[@]}"; do
+  # Normalize filenames starting with - so cpdf doesn't treat them as flags
+  [[ "$file" == -* ]] && file="./$file"
+
+  if [ ! -f "$file" ]; then
+    echo "pdfbates: '$file' not found, skipping" >&2
+    exit_status=1
+    continue
+  fi
+
+  if [ "$dry_run" = true ]; then
+    log "$file: [dry-run] would add Bates numbers (start: $start, pad: $pad)"
+    continue
+  fi
+
+  dir="$(dirname "$file")"
+  if ! tmpfile="$(mktemp "${dir}/.pdfbates.XXXXXX")"; then
+    echo "pdfbates: failed to create temp file for '$file'" >&2
+    exit_status=1
+    tmpfile=""
+    continue
+  fi
+
+  if cpdf "$file" -add-text "%Bates" -bates "$start" -bates-pad-to "$pad" -bottomright 16 -font "Helvetica" -color "black" -opacity 0.3 -o "$tmpfile" 2>/dev/null && [ -s "$tmpfile" ]; then
+    while IFS= read -r attr; do
+      [ -n "$attr" ] && xattr -wx "$attr" "$(xattr -px "$attr" "$file")" "$tmpfile" 2>/dev/null
+    done < <(xattr "$file" 2>/dev/null)
+    chmod "$(stat -f%Mp%Lp "$file" 2>/dev/null || stat --format="%a" "$file")" "$tmpfile"
+    if mv "$tmpfile" "$file"; then
+      tmpfile=""
+      vlog "$file: Bates numbered"
+    else
+      rm -f "$tmpfile"; tmpfile=""
+      echo "pdfbates: failed to replace '$file'" >&2
+      exit_status=1
+    fi
+  else
+    rm -f "$tmpfile"; tmpfile=""
+    echo "pdfbates: failed to process '$file'" >&2
+    exit_status=1
+  fi
+done
+
+exit "$exit_status"
