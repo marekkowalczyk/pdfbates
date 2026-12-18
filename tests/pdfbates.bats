@@ -19,6 +19,11 @@ if [ "$1" = "-version" ]; then
     echo "cpdf AGPL Version 2.9.1 (mock)"
     exit 0
 fi
+if [ "$1" = "-pages" ]; then
+    p="$(grep -o 'MOCK_PAGES:[0-9]*' "$2" 2>/dev/null | head -n 1 | cut -d: -f2)"
+    echo "${p:-1}"
+    exit 0
+fi
 [ -n "${MOCK_CPDF_LOG:-}" ] && echo "$*" >> "$MOCK_CPDF_LOG"
 input="$1"; output=""
 while [ $# -gt 0 ]; do
@@ -230,6 +235,36 @@ setup() {
     run "$SCRIPT" -s 100 -p 6 a.pdf
     [ "$status" -eq 0 ]
     [[ "$(cat "$MOCK_CPDF_LOG")" == *"-bates 100 -bates-pad-to 6"* ]]
+}
+
+@test "increments Bates start number sequentially across multiple files" {
+    setup_mock_cpdf_ok
+    make_pdf a.pdf
+    make_pdf b.pdf
+    make_pdf c.pdf
+    printf '%%MOCK_PAGES:3\n' >> a.pdf
+    printf '%%MOCK_PAGES:5\n' >> b.pdf
+    printf '%%MOCK_PAGES:2\n' >> c.pdf
+    run "$SCRIPT" -v -s 0010 -p 6 a.pdf b.pdf c.pdf
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"a.pdf: Bates numbered (10..12)"* ]]
+    [[ "$output" == *"b.pdf: Bates numbered (13..17)"* ]]
+    [[ "$output" == *"c.pdf: Bates numbered (18..19)"* ]]
+    [[ "$(sed -n '1p' "$MOCK_CPDF_LOG")" == *"-bates 10 -bates-pad-to 6"* ]]
+    [[ "$(sed -n '2p' "$MOCK_CPDF_LOG")" == *"-bates 13 -bates-pad-to 6"* ]]
+    [[ "$(sed -n '3p' "$MOCK_CPDF_LOG")" == *"-bates 18 -bates-pad-to 6"* ]]
+}
+
+@test "--dry-run previews sequential Bates start numbers across multiple files" {
+    setup_mock_cpdf_ok
+    make_pdf a.pdf
+    make_pdf b.pdf
+    printf '%%MOCK_PAGES:4\n' >> a.pdf
+    run "$SCRIPT" -n -s 100 a.pdf b.pdf
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"a.pdf: [dry-run] would add Bates numbers (start: 100, pad: 0)"* ]]
+    [[ "$output" == *"b.pdf: [dry-run] would add Bates numbers (start: 104, pad: 0)"* ]]
+    [ ! -s "$MOCK_CPDF_LOG" ]
 }
 
 @test "-- allows filenames starting with -" {
